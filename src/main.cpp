@@ -14,7 +14,7 @@ int main(int argc, char* argv[]) {
     SetConsoleCP(CP_UTF8);
 #endif
     std::string llm_url = utils::env_or("LLM_CHAT_LLM_URL", "http://localhost:8080");
-    std::string mcp_url = utils::env_or("LLM_CHAT_MCP_URL", "http://localhost:8000/mcp");
+    std::string mcp_url = utils::env_or("LLM_CHAT_MCP_URL", "");
     int max_context = utils::env_int("LLM_CHAT_MAX_CONTEXT", 8192);
     std::string mcp_config_path;
 
@@ -29,8 +29,9 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: llm-chat [--llm-url URL] [--mcp-url URL] [--mcp-config PATH]\n";
             std::cout << "  LLM_CHAT_LLM_URL (" << llm_url << ")\n";
-            std::cout << "  LLM_CHAT_MCP_URL (" << mcp_url << ")\n";
+            std::cout << "  LLM_CHAT_MCP_URL (" << (mcp_url.empty() ? "no default" : mcp_url) << ")\n";
             std::cout << "  LLM_CHAT_MAX_CONTEXT (" << max_context << ")\n";
+            std::cout << "  MCP servers are read from mcp.json\n";
             return 0;
         }
     }
@@ -44,10 +45,6 @@ int main(int argc, char* argv[]) {
             mcp_configs = mcp::MCPConfig::load_from_file(found);
             std::cout << "Loaded MCP config from: " << found << "\n";
         }
-    }
-
-    if (!mcp_configs.empty() && mcp_url == "http://localhost:8000/mcp") {
-        mcp_url = mcp_configs[0].url;
     }
 
     try {

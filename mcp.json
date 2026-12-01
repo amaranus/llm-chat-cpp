@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "exa-mcp": {
+      "type": "streamable-http",
+      "url": "https://mcp.exa.ai/mcp",
+      "env": {
+        "EXA_API_KEY": "API-KEY"
+      }
+    }
+  }
+}

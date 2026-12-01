@@ -96,12 +96,11 @@ static std::string read_file_text(const std::string& path) {
 }
 
 ChatApp::ChatApp(std::string llm_url, std::string mcp_url, int max_context)
-    : llm_url_(std::move(llm_url)), mcp_url_(std::move(mcp_url)), max_context_(max_context),
-      mcp_client_(std::make_unique<mcp::MCPClient>(mcp_url_, http_)) {}
+    : llm_url_(std::move(llm_url)), mcp_url_(std::move(mcp_url)), max_context_(max_context) {}
 
 ChatApp::ChatApp(std::string llm_url, std::string mcp_url, const std::vector<mcp::MCPServerConfig>& mcp_configs, int max_context)
     : llm_url_(std::move(llm_url)), mcp_url_(std::move(mcp_url)), max_context_(max_context),
-      mcp_configs_(mcp_configs), mcp_client_(std::make_unique<mcp::MCPClient>(mcp_url_, http_)) {}
+      mcp_configs_(mcp_configs) {}
 
 void ChatApp::add_file(const std::string& path) {
     fs::file_status status;
@@ -228,38 +227,118 @@ llm::LLMClient::json ChatApp::build_user_message(const std::string& text) {
     return {{"role", "user"}, {"content", content}};
 }
 
-bool ChatApp::try_connect_mcp() {
-    if (mcp_url_.empty()) {
-        for (const auto& cfg : mcp_configs_) {
-            if (!cfg.url.empty()) {
-                mcp_url_ = cfg.url;
-                mcp_client_->set_url(cfg.url);
-                break;
-            }
+bool ChatApp::connect_server(const mcp::MCPServerConfig& cfg) {
+    for (const auto& s : servers_) {
+        if (s.name == cfg.name) {
+            return true; // already connected
         }
     }
 
-    if (mcp_url_.empty()) {
+    std::unique_ptr<mcp::IMCPClient> client;
+    try {
+        if (cfg.is_http()) {
+            client = std::make_unique<mcp::MCPClient>(cfg.url, http_);
+        } else if (cfg.is_stdio()) {
+            client = std::make_unique<mcp::MCPStdioClient>(cfg.command, cfg.args, cfg.env);
+        } else {
+            return false;
+        }
+
+        client->initialize();
+        std::string sid = client->session_id();
+        if (sid.empty()) {
+            return false;
+        }
+
+        ServerConnection conn;
+        conn.name = cfg.name;
+        conn.url = client->display_url();
+        conn.client = std::move(client);
+
+        size_t server_index = servers_.size();
+        try {
+            auto server_tools = conn.client->list_tools();
+            for (auto& t : server_tools) {
+                std::string original_name = t.name;
+                // Namespace colliding tool names so every server stays reachable.
+                if (tool_to_server_.count(t.name)) {
+                    t.name = cfg.name + "__" + t.name;
+                }
+                tool_to_server_[t.name] = server_index;
+                tool_original_name_[t.name] = original_name;
+                conn.tools.push_back(std::move(t));
+            }
+        } catch (const std::exception& e) {
+            std::cout << utils::color("failed to list tools: ", 33) << e.what() << " ";
+        }
+
+        mcp_url_ = conn.url;
+        servers_.push_back(std::move(conn));
+        mcp_available_ = true;
+        return true;
+    } catch (const std::exception& e) {
+        std::cout << utils::color("failed", 31) << " (" << e.what() << ")";
+        return false;
+    }
+}
+
+void ChatApp::disconnect_all() {
+    for (auto& s : servers_) {
+        if (s.client) s.client->disconnect();
+    }
+    servers_.clear();
+    tool_to_server_.clear();
+    tool_original_name_.clear();
+    mcp_available_ = false;
+}
+
+bool ChatApp::disconnect_server(const std::string& name) {
+    auto it = std::find_if(servers_.begin(), servers_.end(),
+                           [&](const ServerConnection& s) { return s.name == name; });
+    if (it == servers_.end()) {
         return false;
     }
 
-    try {
-        auto init_resp = mcp_client_->initialize();
-        std::string sid = mcp_client_->session_id();
-        if (!sid.empty()) {
-            mcp_available_ = true;
-            return true;
-        }
-    } catch (...) {}
+    if (it->client) it->client->disconnect();
+    servers_.erase(it);
 
-    mcp_available_ = false;
-    return false;
+    // Re-index the remaining tools after the erase.
+    tool_to_server_.clear();
+    for (size_t i = 0; i < servers_.size(); ++i) {
+        for (const auto& t : servers_[i].tools) {
+            tool_to_server_[t.name] = i;
+        }
+    }
+
+    mcp_available_ = !servers_.empty();
+    return true;
+}
+
+void ChatApp::rebuild_tools(std::vector<mcp::MCPTool>& tools) {
+    tools.clear();
+    for (const auto& s : servers_) {
+        for (const auto& t : s.tools) {
+            tools.push_back(t);
+        }
+    }
+}
+
+mcp::IMCPClient* ChatApp::client_for_tool(const std::string& name) {
+    auto it = tool_to_server_.find(name);
+    if (it == tool_to_server_.end() || it->second >= servers_.size()) {
+        return nullptr;
+    }
+    return servers_[it->second].client.get();
 }
 
 void ChatApp::show_mcp_status() {
-    if (mcp_available_) {
-        std::cout << utils::color("MCP Status: ", 32) << utils::color("Connected", 32) << "\n";
-        std::cout << "  URL: " << mcp_url_ << "\n";
+    if (!servers_.empty()) {
+        std::cout << utils::color("MCP Status: ", 32)
+                  << utils::color(std::to_string(servers_.size()) + " server(s) connected", 32) << "\n";
+        for (const auto& s : servers_) {
+            std::cout << "  - " << utils::color(s.name, 36) << ": " << s.url
+                      << " (" << s.tools.size() << " tools)\n";
+        }
     } else {
         std::cout << utils::color("MCP Status: ", 33) << utils::color("Disconnected", 33) << "\n";
         if (!mcp_url_.empty()) {
@@ -268,7 +347,7 @@ void ChatApp::show_mcp_status() {
         if (!mcp_configs_.empty()) {
             std::cout << "  Available servers:\n";
             for (const auto& cfg : mcp_configs_) {
-                std::cout << "    - " << utils::color(cfg.name, 36) << ": " << cfg.url << "\n";
+                std::cout << "    - " << utils::color(cfg.name, 36) << ": " << cfg.display_url() << "\n";
             }
         }
     }
@@ -294,73 +373,75 @@ bool ChatApp::handle_command(const std::string& input, json& messages,
         show_mcp_status();
         return true;
     }
-    if (input == "/mcp connect") {
+    if (input == "/mcp connect" || input.rfind("/mcp connect ", 0) == 0) {
+        std::string only_name = input.size() > 12 ? utils::trim(input.substr(12)) : "";
         std::cout << "Attempting MCP connection...\n";
+
+        auto try_connect = [this](const mcp::MCPServerConfig& cfg) -> bool {
+            std::cout << "  " << cfg.name << ": " << cfg.display_url() << " ... ";
+            std::cout.flush();
+            if (!connect_server(cfg)) {
+                std::cout << "\n";
+                return false;
+            }
+            std::cout << utils::color("ok", 32)
+                      << " (" << servers_.back().tools.size() << " tools)\n";
+            return true;
+        };
+
+        bool any = false;
         if (!mcp_configs_.empty()) {
+            bool found_cfg = false;
             for (const auto& cfg : mcp_configs_) {
-                if (!cfg.url.empty()) {
-                    std::cout << "  Trying " << cfg.name << ": " << cfg.url << " ... ";
-                    std::cout.flush();
-                    mcp_client_->set_url(cfg.url);
-                    mcp_client_->disconnect();
-                    try {
-                        mcp_client_->initialize();
-                        std::string sid = mcp_client_->session_id();
-                        std::cout << utils::color("ok", 32);
-                        if (!sid.empty()) {
-                            std::cout << " (session: " << sid.substr(0, 16) << "...)";
-                        }
-                        std::cout << "\n";
-                        mcp_available_ = true;
-                        mcp_url_ = cfg.url;
-                        tools = mcp_client_->list_tools();
-                        std::cout << "MCP tools (" << tools.size() << "): ";
-                        for (size_t i = 0; i < tools.size(); ++i) {
-                            if (i > 0) std::cout << ", ";
-                            std::cout << utils::color(tools[i].name, 36);
-                        }
-                        std::cout << "\n";
-                        return true;
-                    } catch (const std::exception& e) {
-                        std::cout << utils::color("failed", 31) << " (" << e.what() << ")\n";
-                    }
-                }
+                if (!cfg.is_enabled()) continue;
+                if (!only_name.empty() && cfg.name != only_name) continue;
+                found_cfg = true;
+                if (try_connect(cfg)) any = true;
+            }
+            if (!only_name.empty() && !found_cfg) {
+                std::cout << utils::color("No MCP server named '" + only_name + "' in config.\n", 33);
             }
         } else if (!mcp_url_.empty()) {
-            std::cout << "  Trying " << mcp_url_ << " ... ";
-            std::cout.flush();
-            mcp_client_->disconnect();
-            try {
-                mcp_client_->initialize();
-                std::string sid = mcp_client_->session_id();
-                std::cout << utils::color("ok", 32);
-                if (!sid.empty()) {
-                    std::cout << " (session: " << sid.substr(0, 16) << "...)";
-                }
-                std::cout << "\n";
-                mcp_available_ = true;
-                tools = mcp_client_->list_tools();
-                std::cout << "MCP tools (" << tools.size() << "): ";
-                for (size_t i = 0; i < tools.size(); ++i) {
-                    if (i > 0) std::cout << ", ";
-                    std::cout << utils::color(tools[i].name, 36);
-                }
-                std::cout << "\n";
-                return true;
-            } catch (const std::exception& e) {
-                std::cout << utils::color("failed", 31) << " (" << e.what() << ")\n";
-            }
+            mcp::MCPServerConfig cfg;
+            cfg.name = "mcp-url";
+            cfg.url = mcp_url_;
+            any = try_connect(cfg);
         } else {
-            std::cout << utils::color("No MCP server configured. Create mcp.json in the exe directory.\n", 33);
+            std::cout << utils::color("No MCP server configured. Create mcp.json in the exe directory or working directory.\n", 33);
         }
-        mcp_available_ = false;
+
+        mcp_available_ = !servers_.empty();
+        rebuild_tools(tools);
+        std::cout << "MCP tools (" << tools.size() << "): ";
+        for (size_t i = 0; i < tools.size(); ++i) {
+            if (i > 0) std::cout << ", ";
+            std::cout << utils::color(tools[i].name, 36);
+        }
+        std::cout << "\n";
+        (void)any;
         return true;
     }
-    if (input == "/mcp disconnect") {
-        mcp_client_->disconnect();
-        mcp_available_ = false;
-        tools.clear();
-        std::cout << utils::color("MCP disconnected.\n", 33);
+    if (input == "/mcp disconnect" || input.rfind("/mcp disconnect ", 0) == 0) {
+        std::string only_name = input.size() > 15 ? utils::trim(input.substr(15)) : "";
+        if (only_name.empty()) {
+            disconnect_all();
+            tools.clear();
+            std::cout << utils::color("MCP disconnected.\n", 33);
+        } else if (disconnect_server(only_name)) {
+            rebuild_tools(tools);
+            std::cout << utils::color("Disconnected MCP server: ", 33)
+                      << utils::color(only_name, 36) << "\n";
+        } else {
+            std::cout << utils::color("No connected MCP server named '" + only_name + "'.\n", 33);
+            if (!servers_.empty()) {
+                std::cout << "  Connected: ";
+                for (size_t i = 0; i < servers_.size(); ++i) {
+                    if (i > 0) std::cout << ", ";
+                    std::cout << servers_[i].name;
+                }
+                std::cout << "\n";
+            }
+        }
         return true;
     }
     if (input == "/tools") {
@@ -539,42 +620,50 @@ void ChatApp::run() {
         }
     }
 
-    std::cout << "Connecting to MCP: " << mcp_url_ << " ... ";
-    std::cout.flush();
-    try {
-        auto init_resp = mcp_client_->initialize();
-        std::string sid = mcp_client_->session_id();
-        std::cout << utils::color("ok", 32);
-        if (!sid.empty()) {
-            std::cout << " (session: " << sid.substr(0, 16) << "...)";
-        }
-        std::cout << "\n";
-        mcp_available_ = true;
-    } catch (const std::exception& e) {
-        std::cout << utils::color("failed", 31) << " (" << e.what() << ")\n";
-        std::cout << utils::color("Continuing without MCP tools. Use /mcp to reconnect.\n", 33);
-        mcp_available_ = false;
-    }
-
     std::vector<mcp::MCPTool> tools;
-    if (mcp_available_) {
-        try {
-            tools = mcp_client_->list_tools();
-            std::cout << "MCP tools (" << tools.size() << "): ";
-            for (size_t i = 0; i < tools.size(); ++i) {
-                if (i > 0) std::cout << ", ";
-                std::cout << utils::color(tools[i].name, 36);
+
+    if (!mcp_configs_.empty()) {
+        for (const auto& cfg : mcp_configs_) {
+            if (!cfg.is_enabled()) continue;
+            std::cout << "Connecting to MCP: " << utils::color(cfg.name, 36) << " ... ";
+            std::cout.flush();
+            if (connect_server(cfg)) {
+                std::cout << utils::color("ok", 32)
+                          << " (" << servers_.back().tools.size() << " tools)\n";
+            } else {
+                std::cout << "\n";
             }
-            std::cout << "\n";
-        } catch (const std::exception& e) {
-            std::cout << utils::color("Failed to list tools: ", 33) << e.what() << "\n";
+        }
+        if (servers_.empty()) {
+            std::cout << utils::color("Continuing without MCP tools. Use /mcp to reconnect.\n", 33);
+        }
+    } else if (!mcp_url_.empty()) {
+        std::cout << "Connecting to MCP: " << mcp_url_ << " ... ";
+        std::cout.flush();
+        mcp::MCPServerConfig cfg;
+        cfg.name = "mcp-url";
+        cfg.url = mcp_url_;
+        if (connect_server(cfg)) {
+            std::cout << utils::color("ok", 32) << "\n";
+        } else {
+            std::cout << "\n" << utils::color("Continuing without MCP tools. Use /mcp to reconnect.\n", 33);
         }
     } else {
-        if (!mcp_configs_.empty()) {
-            std::cout << utils::color("Available MCP servers (use /mcp to connect):\n", 90);
-            for (const auto& cfg : mcp_configs_) {
-                std::cout << "  - " << utils::color(cfg.name, 36) << ": " << cfg.url << "\n";
-            }
+        std::cout << utils::color("No MCP server configured. Create mcp.json in the exe directory or working directory.\n", 90);
+    }
+
+    if (!servers_.empty()) {
+        rebuild_tools(tools);
+        std::cout << "MCP tools (" << tools.size() << "): ";
+        for (size_t i = 0; i < tools.size(); ++i) {
+            if (i > 0) std::cout << ", ";
+            std::cout << utils::color(tools[i].name, 36);
+        }
+        std::cout << "\n";
+    } else if (!mcp_configs_.empty()) {
+        std::cout << utils::color("Available MCP servers (use /mcp to connect):\n", 90);
+        for (const auto& cfg : mcp_configs_) {
+            std::cout << "  - " << utils::color(cfg.name, 36) << ": " << cfg.display_url() << "\n";
         }
     }
 
@@ -585,17 +674,21 @@ void ChatApp::run() {
     llm::LLMClient::json messages = llm::LLMClient::json::array();
     llm::LLMClient::json openai_tools = llm::LLMClient::json::array();
 
-    for (const auto& t : tools) {
-        llm::LLMClient::json ot = {
-            {"type", "function"},
-            {"function", {
-                {"name", t.name},
-                {"description", t.description},
-                {"parameters", t.input_schema}
-            }}
-        };
-        openai_tools.push_back(std::move(ot));
-    }
+    auto build_openai_tools = [&]() {
+        openai_tools = llm::LLMClient::json::array();
+        for (const auto& t : tools) {
+            llm::LLMClient::json ot = {
+                {"type", "function"},
+                {"function", {
+                    {"name", t.name},
+                    {"description", t.description},
+                    {"parameters", t.input_schema}
+                }}
+            };
+            openai_tools.push_back(std::move(ot));
+        }
+    };
+    build_openai_tools();
 
     while (g_running) {
         char* line = readline(utils::rl_prompt(utils::color(utils::bold(">> "), 32)).c_str());
@@ -617,6 +710,8 @@ void ChatApp::run() {
         }
 
         messages.push_back(build_user_message(input));
+
+        build_openai_tools();
 
         bool tool_loop = true;
         int tool_call_count = 0;
@@ -735,7 +830,16 @@ void ChatApp::run() {
 
                         llm::LLMClient::json mcp_result;
                         try {
-                            mcp_result = mcp_client_->call_tool(tool_name, tool_args);
+                            auto* tool_client = client_for_tool(tool_name);
+                            if (!tool_client) {
+                                throw std::runtime_error("no MCP server provides tool '" + tool_name + "'");
+                            }
+                            std::string actual_name = tool_name;
+                            auto name_it = tool_original_name_.find(tool_name);
+                            if (name_it != tool_original_name_.end()) {
+                                actual_name = name_it->second;
+                            }
+                            mcp_result = tool_client->call_tool(actual_name, tool_args);
                         } catch (const std::exception& e) {
                             mcp_result = {
                                 {"result", {
@@ -789,11 +893,12 @@ void ChatApp::run() {
 }
 
 void ChatApp::print_logo() {
-    std::cout << R"(██      ██      ███    ███        ██████ ██   ██  █████  ████████  )" "\n";
-    std::cout << R"(██      ██      ████  ████       ██      ██   ██ ██   ██    ██     )" "\n";
-    std::cout << R"(██      ██      ██ ████ ██ █████ ██      ███████ ███████    ██     )" "\n";
-    std::cout << R"(██      ██      ██  ██  ██       ██      ██   ██ ██   ██    ██     )" "\n";
-    std::cout << R"(███████ ███████ ██      ██        ██████ ██   ██ ██   ██    ██     )" "\n";
+    std::cout << R"(██╗     ██╗     ███╗   ███╗       ██████╗██╗  ██╗ █████╗ ████████╗ )" "\n";
+    std::cout << R"(██║     ██║     ████╗ ████║      ██╔════╝██║  ██║██╔══██╗╚══██╔══╝ )" "\n";
+    std::cout << R"(██║     ██║     ██╔████╔██║█████╗██║     ███████║███████║   ██║    )" "\n";
+    std::cout << R"(██║     ██║     ██║╚██╔╝██║╚════╝██║     ██╔══██║██╔══██║   ██║    )" "\n";
+    std::cout << R"(███████╗███████╗██║ ╚═╝ ██║      ╚██████╗██║  ██║██║  ██║   ██║    )" "\n";
+    std::cout << R"(╚══════╝╚══════╝╚═╝     ╚═╝       ╚═════╝╚═╝  ╚═╝╚═╝  ╚═╝   ╚═╝    )" "\n";
 }
 
 void ChatApp::print_help() {

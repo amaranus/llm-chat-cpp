@@ -40,6 +40,22 @@ std::vector<MCPServerConfig> MCPConfig::load_from_file(const std::string& path) 
                 cfg.type = server["type"].get<std::string>();
             }
 
+            if (server.contains("command")) {
+                cfg.command = server["command"].get<std::string>();
+            }
+
+            if (server.contains("args")) {
+                for (const auto& a : server["args"]) {
+                    if (a.is_string()) cfg.args.push_back(a.get<std::string>());
+                }
+            }
+
+            if (server.contains("env")) {
+                for (auto& [k, v] : server["env"].items()) {
+                    if (v.is_string()) cfg.env[k] = v.get<std::string>();
+                }
+            }
+
             if (server.contains("headers")) {
                 cfg.headers = server["headers"];
             }
@@ -48,7 +64,7 @@ std::vector<MCPServerConfig> MCPConfig::load_from_file(const std::string& path) 
                 cfg.enabled = server["enabled"].get<bool>();
             }
 
-            if (!cfg.url.empty() && cfg.enabled) {
+            if (cfg.is_enabled()) {
                 configs.push_back(std::move(cfg));
             }
         }
@@ -77,17 +93,21 @@ std::vector<MCPServerConfig> MCPConfig::load_from_cwd() {
 }
 
 std::string MCPConfig::find_config_file() {
+    return find_config_file("mcp.json");
+}
+
+std::string MCPConfig::find_config_file(const std::string& name) {
 #ifdef _WIN32
     char buf[MAX_PATH];
     GetModuleFileNameA(NULL, buf, MAX_PATH);
     fs::path exe_path(buf);
-    fs::path exe_dir_config = exe_path.parent_path() / "mcp.json";
+    fs::path exe_dir_config = exe_path.parent_path() / name;
     if (fs::exists(exe_dir_config)) {
         return exe_dir_config.string();
     }
 #endif
 
-    fs::path cwd_config = fs::current_path() / "mcp.json";
+    fs::path cwd_config = fs::current_path() / name;
     if (fs::exists(cwd_config)) {
         return cwd_config.string();
     }

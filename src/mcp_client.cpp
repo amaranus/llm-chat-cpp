@@ -138,4 +138,8 @@ const std::string& MCPClient::url() const {
     return base_url_;
 }
 
+std::string MCPClient::display_url() const {
+    return base_url_;
+}
+
 } // namespace mcp

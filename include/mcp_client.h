@@ -12,16 +12,30 @@ struct MCPTool {
     http::HttpClient::json input_schema;
 };
 
-class MCPClient {
+class IMCPClient {
+public:
+    virtual ~IMCPClient() = default;
+    virtual http::HttpClient::json initialize() = 0;
+    virtual std::vector<MCPTool> list_tools() = 0;
+    virtual http::HttpClient::json call_tool(const std::string& name, const http::HttpClient::json& arguments) = 0;
+    virtual const std::string& session_id() const = 0;
+    virtual bool is_connected() const = 0;
+    virtual void disconnect() = 0;
+    virtual std::string display_url() const = 0;
+};
+
+class MCPClient : public IMCPClient {
 public:
     MCPClient(std::string base_url, const http::HttpClient& http);
 
-    http::HttpClient::json initialize();
-    std::vector<MCPTool> list_tools();
-    http::HttpClient::json call_tool(const std::string& name, const http::HttpClient::json& arguments);
-    const std::string& session_id() const;
-    bool is_connected() const;
-    void disconnect();
+    http::HttpClient::json initialize() override;
+    std::vector<MCPTool> list_tools() override;
+    http::HttpClient::json call_tool(const std::string& name, const http::HttpClient::json& arguments) override;
+    const std::string& session_id() const override;
+    bool is_connected() const override;
+    void disconnect() override;
+    std::string display_url() const override;
+
     void set_url(const std::string& url);
     const std::string& url() const;
 

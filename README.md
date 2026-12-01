@@ -61,7 +61,7 @@ llama-server -m <model.gguf> --port 8080
 
 ### 2. Configure MCP Server
 
-Create a `mcp.json` file in the same directory as the binary (or working directory):
+Create an `mcp.json` file in the same directory as the binary (or working directory). Both HTTP servers and command-based (stdio) servers are supported:
 
 ```json
 {
@@ -70,13 +70,18 @@ Create a `mcp.json` file in the same directory as the binary (or working directo
       "type": "http",
       "url": "https://mcp.exa.ai/mcp"
     },
-    "local-tools": {
-      "type": "http",
-      "url": "http://localhost:8000/mcp"
+    "general-rag": {
+      "command": "uv",
+      "args": ["run", "--no-sync", "python", "server.py"],
+      "env": {
+        "MY_VAR": "my_value"
+      }
     }
   }
 }
 ```
+
+> MCP servers are only loaded from `mcp.json`. If it is not present, the app starts without MCP tools.
 
 ### 3. Run llm-chat
 
@@ -104,7 +109,7 @@ If MCP connection fails at startup, the app continues without tools. Use `/mcp c
 | Variable | Default | Description |
 |---|---|---|
 | `LLM_CHAT_LLM_URL` | `http://localhost:8080` | llama.cpp server address |
-| `LLM_CHAT_MCP_URL` | `http://localhost:8000/mcp` | MCP server address |
+| `LLM_CHAT_MCP_URL` | *(none)* | MCP server address (overrides mcp.json) |
 | `LLM_CHAT_MAX_CONTEXT` | `8192` | Max context token count (for percentage display) |
 
 ```bash
@@ -137,15 +142,17 @@ export LLM_CHAT_MAX_CONTEXT=4096
 
 ```
 ┌─────────────┐      ┌──────────────┐      ┌──────────────┐
-│  llm-chat   │─────▶│  llama.cpp   │      │  MCP Server  │
+│  llm-chat   │──────│  OpenAI Comp.│──────│  MCP Server  │
 │  (C++ CLI)  │      │  :8080       │      │  (HTTP)      │
 │             │      │  /v1/chat/   │      │  JSON-RPC    │
 │             │      │  completions │      │  tools/list  │
 │             │      └──────────────┘      │  tools/call  │
-│             │                           └──────────────┘
-│             │ mcp.json                   Supports SSE
-│             │ auto-discovery             and JSON
+│             │                            └──────────────┘
+│             │                             Supports SSE
+│             │                             and JSON
 └─────────────┘
+mcp.json
+auto-discovery
 ```
 
 1. App searches for `mcp.json` in exe dir, then working dir
@@ -161,9 +168,15 @@ The app reads `mcp.json` from (in order):
 1. Same directory as the executable
 2. Current working directory
 
+If no `mcp.json` is found, MCP is skipped.
+
 You can also specify a custom path with `--mcp-config`.
 
 ### Standard mcp.json Format
+
+Two server types are supported:
+
+**HTTP server** (talks to a running MCP endpoint over HTTP):
 
 ```json
 {
@@ -180,9 +193,31 @@ You can also specify a custom path with `--mcp-config`.
 }
 ```
 
+**Command server** (the app launches the process and talks to it over stdio):
+
+```json
+{
+  "mcpServers": {
+    "server-name": {
+      "command": "uv",
+      "args": ["run", "--no-sync", "python", "server.py"],
+      "env": {
+        "MY_VAR": "my_value"
+      },
+      "enabled": true
+    }
+  }
+}
+```
+
 | Field | Required | Description |
 |---|---|---|
-| `type` | Yes | Must be `"http"` |
-| `url` | Yes | MCP server endpoint URL |
+| `type` | No | `"http"` for endpoint servers |
+| `url` | One of `url`/`command` | MCP server endpoint URL |
+| `command` | One of `url`/`command` | Executable to launch for stdio servers |
+| `args` | No | Arguments for the command |
+| `env` | No | Environment variables for the command |
 | `headers` | No | Additional HTTP headers |
 | `enabled` | No | Set `false` to skip (default: `true`) |
+
+At startup the app connects to the first enabled server in the file; use `/mcp connect` to switch between servers.
